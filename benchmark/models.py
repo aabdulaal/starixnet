@@ -1195,7 +1195,6 @@ class SARIMA(BaseModel):
         self._model: SARIMAX | list[SARIMAX] | None = None
         self._res: SARIMAXResults | list[SARIMAXResults] | None = None
         self._state_timestamp: int = 0
-        self._state_size: int = 0
         self._step_size: int = 0
         self._prediction_length = self.forecast_steps + (1 if self.skip_current_step else 0)
 
@@ -1217,30 +1216,19 @@ class SARIMA(BaseModel):
         exog: ExogFrames | None = None,
         epochs: int = 100,
         low_memory: bool = True,
-        max_state_size: int | None = None,
         **kwargs: Any,
     ) -> Self:
         endog, _ = super().fit(endog, exog=None, **kwargs)
         self._state_timestamp = int(endog.index[-1])
-        endog_size = endog.shape[0]
-        self._state_size = min(max_state_size, endog_size) if max_state_size else endog_size
         self._step_size = int(endog.index[1] - endog.index[0])
 
         if self._model is None:
             self._build(endog)
 
         if self._endog_size > 1:
-            self._res = [
-                self._fit_one(model, epochs=epochs, low_memory=low_memory, trim=max_state_size is not None)
-                for model in self._model
-            ]
+            self._res = [model.fit(maxiter=epochs, low_memory=low_memory) for model in self._model]
         else:
-            self._res = self._fit_one(
-                self._model,
-                epochs=epochs,
-                low_memory=low_memory,
-                trim=max_state_size is not None,
-            )
+            self._res = self._model.fit(maxiter=epochs, low_memory=low_memory)
         return self
 
     def predict(
@@ -1271,7 +1259,6 @@ class SARIMA(BaseModel):
                 "_model": self._model,
                 "_res": self._res,
                 "_state_timestamp": self._state_timestamp,
-                "_state_size": self._state_size,
                 "_step_size": self._step_size,
                 "_prediction_length": self._prediction_length,
             }
@@ -1288,77 +1275,30 @@ class SARIMA(BaseModel):
 
     # ---------------------------------------------------------------------------------------------------------- private
 
-    _RES_ARRAYS_TRAILING_KEEP = (
-        # attributes indexed as ``[-(state_size - 1):]`` along the last axis
-        "filtered_state",
-        "predicted_state",  # special-cased: keeps full state_size
-        "forecasts",
-        "forecasts_error",
-        "standardized_forecasts_error",
-        "scaled_smoothed_estimator",
-        "smoothing_error",
-        "smoothed_state",
-        "smoothed_measurement_disturbance",
-        "smoothed_state_disturbance",
-    )
-
-    def _fit_one(
-        self,
-        model: SARIMAX,
-        epochs: int,
-        low_memory: bool,
-        trim: bool,
-    ) -> SARIMAXResults:
-        res = model.fit(maxiter=epochs, low_memory=low_memory)
-        if not trim:
-            return res
-
-        keep = self._state_size
-        keep_minus_one = max(0, keep - 1)
-
-        res.data.endog = res.data.endog[-keep:]
-        res.data.data.orig_endog = res.data.data.orig_endog[-keep:]
-
-        for attr in ("filtered", "filtered_cov", "predicted", "predicted_cov", "smoothed", "smoothed_cov"):
-            setattr(res.states, attr, getattr(res.states, attr)[-keep:])
-
-        # 2-d / 3-d state arrays
-        res.filtered_state = res.filtered_state[:, -keep_minus_one:]
-        res.filtered_state_cov = res.filtered_state_cov[:, :, -keep_minus_one:]
-        res.predicted_state = res.predicted_state[:, -keep:]
-        res.predicted_state_cov = res.predicted_state_cov[:, :, -keep:]
-
-        res.forecasts = res.forecasts[:, -keep_minus_one:]
-        res.forecasts_error = res.forecasts_error[:, -keep_minus_one:]
-        res.forecasts_error_cov = res.forecasts_error_cov[:, :, -keep_minus_one:]
-        res.standardized_forecasts_error = res.standardized_forecasts_error[:, -keep_minus_one:]
-
-        res.scaled_smoothed_estimator = res.scaled_smoothed_estimator[:, -keep_minus_one:]
-        res.scaled_smoothed_estimator_cov = res.scaled_smoothed_estimator_cov[:, :, -keep_minus_one:]
-        res.smoothing_error = res.smoothing_error[:, -keep_minus_one:]
-        res.smoothed_state = res.smoothed_state[:, -keep_minus_one:]
-        res.smoothed_state_cov = res.smoothed_state_cov[:, :, -keep_minus_one:]
-        res.smoothed_state_autocov = res.smoothed_state_autocov[:, :, -keep_minus_one:]
-        res.smoothed_measurement_disturbance = res.smoothed_measurement_disturbance[:, -keep_minus_one:]
-        res.smoothed_state_disturbance = res.smoothed_state_disturbance[:, -keep_minus_one:]
-        res.smoothed_measurement_disturbance_cov = res.smoothed_measurement_disturbance_cov[:, :, -keep_minus_one:]
-        res.smoothed_state_disturbance_cov = res.smoothed_state_disturbance_cov[:, :, -keep_minus_one:]
-        return res
-
     def _update_state(
         self,
         res: SARIMAXResults,
         missing_state_size: int,
         endog: pd.Series | pd.DataFrame,
     ) -> SARIMAXResults:
+        values = endog.values.reshape(-1)
         if missing_state_size > 0:
-            res = res.append(res.forecast(missing_state_size))
+            values = np.concatenate([np.full(missing_state_size, np.nan), values])
         elif missing_state_size < 0:
-            endog = endog.iloc[-missing_state_size:]
-        if endog.shape[0] > 0:
-            res = res.append(endog.values.reshape(-1))
-        res.data.endog = res.data.endog[-self._state_size :]
-        return res
+            values = values[-missing_state_size:]
+        if values.size == 0:
+            return res
+        return self._extend(res, values)
+
+    @staticmethod
+    def _extend(res: SARIMAXResults, values: np.ndarray) -> SARIMAXResults:
+        filter_results = res.filter_results
+        model = res.model.clone(values)
+        model.ssm.initialize_known(
+            filter_results.predicted_state[:, -1],
+            filter_results.predicted_state_cov[:, :, -1],
+        )
+        return model.filter(res.params, cov_type="none", low_memory=True)
 
     def _forecast(self, res: SARIMAXResults) -> np.ndarray:
         return res.forecast(self._prediction_length)[-self.forecast_steps :].reshape(1, -1, 1)
